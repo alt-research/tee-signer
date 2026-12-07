@@ -1,0 +1,295 @@
+name: GCP runner image
+
+# AltLayer addition to this fork (not upstream). Rebuilds a tee-signer
+# release's GCP runner image (the Confidential Space workload), checks that
+# its digest equals the one Lido published for that release, and only then
+# pushes it to Artifact Registry:
+#
+#   us-west1-docker.pkg.dev/shared-resources-alt/tee-signer/runner-gcp-<chain>[-test]:<version>
+#
+# Lido publishes digests, not images: every operator builds the image and
+# compares (release notes, "Rebuild"). The build is reproducible, so a
+# matching digest proves the image is the released code, whoever built it.
+# The digest is also what the signer's WIF condition and VM metadata pin
+# (alt-research/devops-tf gcp/environments/experimental-workloads).
+#
+# The build job mirrors the GCP part of release/release-build.sh (steps 1 to
+# 3): the pinned release builder image, Go modules and NTS crates fetched,
+# the C core and the runner built offline in the builder, then
+# platform-gcp/deploy/build-image.sh (pinned BuildKit, built twice). It skips
+# the Nitro and Azure lanes, which the GCP image doesn't depend on. It has no
+# cloud credentials and no id-token permission.
+#
+# The push job gets a short-lived token through the keyless OIDC publisher
+# managed in devops-tf (ar_github_actions_oidc_publishers.tee-signer in
+# gcp/environments/shared-resources-alt). Its attribute condition admits only
+# this workflow, dispatched from main. skopeo copies the OCI archive with its
+# digest unchanged; the job reads the manifest back and checks the digest.
+#
+# A new release: add its commit and its GCP digests (release notes,
+# "Measurements") to the release table below, in a PR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: tee-signer release
+        type: choice
+        options: [v0.1.0]
+        default: v0.1.0
+      chain:
+        description: Chain build (hoodi builds have test and prod images; mainnet is prod only)
+        type: choice
+        options: [hoodi, mainnet]
+        default: hoodi
+      variant:
+        description: "test: the operator can read the runner's logs (log_redirect always). prod: no logs (never)"
+        type: choice
+        options: [test, prod]
+        default: test
+      push:
+        description: Push to Artifact Registry after the digest check
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcp-runner-image-${{ inputs.version }}-${{ inputs.chain }}-${{ inputs.variant }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: us-west1-docker.pkg.dev
+  IMAGE_REPO: us-west1-docker.pkg.dev/shared-resources-alt/tee-signer
+
+jobs:
+  release:
+    name: Release table
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.table.outputs.commit }}
+      digest: ${{ steps.table.outputs.digest }}
+      image: ${{ steps.table.outputs.image }}
+    steps:
+      - id: table
+        env:
+          VERSION: ${{ inputs.version }}
+          CHAIN: ${{ inputs.chain }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
+          # From github.com/lidofinance/tee-signer/releases (the tag's commit,
+          # and "GCP image digest" in Measurements).
+          case "$VERSION" in
+            v0.1.0) commit=00c108e7ca4c88fcd8fc548649722954afea66e8 ;;
+            *) echo "::error::unknown release $VERSION"; exit 1 ;;
+          esac
+          case "$VERSION:$CHAIN:$VARIANT" in
+            v0.1.0:mainnet:prod) digest=sha256:bf92b785408f5fd8a20025c1d673672c1c3ebd6e7cec27a0b9e3aef4a9cf9095 ;;
+            v0.1.0:hoodi:prod)   digest=sha256:36bb604187f39c356beb20810c60f9de852c9d61ab8fbd71f384291c7762bdd7 ;;
+            v0.1.0:hoodi:test)   digest=sha256:292ac972520b5264db464debde4e1557b63b70eb6df985e60e0ad92116002343 ;;
+            *:mainnet:test) echo "::error::mainnet builds are prod only"; exit 1 ;;
+            *) echo "::error::no published digest for $VERSION $CHAIN $VARIANT"; exit 1 ;;
+          esac
+          name=runner-gcp
+          [ "$CHAIN" = mainnet ] || name="$name-$CHAIN"
+          [ "$VARIANT" = prod ] || name="$name-test"
+          {
+            echo "commit=$commit"
+            echo "digest=$digest"
+            echo "image=$IMAGE_REPO/$name"
+          } >>"$GITHUB_OUTPUT"
+          echo "$VERSION $CHAIN $VARIANT: commit $commit, expected $digest, image $IMAGE_REPO/$name:$VERSION" >>"$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build and verify
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      COMMIT: ${{ needs.release.outputs.commit }}
+      EXPECTED_DIGEST: ${{ needs.release.outputs.digest }}
+      CHAIN: ${{ inputs.chain }}
+      IMAGE_VARIANT: ${{ inputs.variant }}
+    steps:
+      # The release commit itself (the fork has it on main), not this
+      # workflow's commit. Into src/: release-build.sh-style checks want a
+      # clean tree, and nothing else may write into it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          path: src
+          persist-credentials: false
+
+      - name: Check the checkout
+        working-directory: src
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::HEAD is $(git rev-parse HEAD), want $COMMIT"; exit 1; }
+          [ -z "$(git status --porcelain --untracked-files=normal --ignored=matching)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+
+      # Any Go for the host-side checks (build-image.sh reads the runner's
+      # build info); the runner itself builds with the builder image's Go.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: src/tee-signer/go.mod
+          cache: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # build-image.sh checks that the loaded image's id is its manifest
+      # digest, which needs Docker's containerd image store.
+      - name: Docker with the containerd image store
+        run: |
+          set -euo pipefail
+          cfg=/etc/docker/daemon.json
+          [ -s "$cfg" ] || echo '{}' | sudo tee "$cfg" >/dev/null
+          jq '.features["containerd-snapshotter"] = true' "$cfg" | sudo tee "$cfg.new" >/dev/null
+          sudo mv "$cfg.new" "$cfg"
+          sudo systemctl restart docker
+          docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter
+          sudo apt-get install -y -qq gettext-base file jq >/dev/null
+
+      - name: Release builder image
+        working-directory: src
+        run: |
+          set -euo pipefail
+          docker buildx build -q --no-cache --load -f release/builder.Dockerfile -t "signer-release-builder:$COMMIT" release >/dev/null
+          id="$(docker image inspect "signer-release-builder:$COMMIT" --format '{{.Id}}')"
+          echo "SIGNER_BUILDER_IMAGE=$id" >>"$GITHUB_ENV"
+          echo "builder image $id" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch Go modules and NTS crates
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export SIGNER_GOMODCACHE="$PWD/build/gomod"
+          echo "SIGNER_GOMODCACHE=$SIGNER_GOMODCACHE" >>"$GITHUB_ENV"
+          mkdir -p "$SIGNER_GOMODCACHE"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOMODCACHE=/gomod \
+            -v "$SIGNER_GOMODCACHE:/gomod" -v "$PWD:$PWD" -w "$PWD" \
+            "$SIGNER_BUILDER_IMAGE" bash release/build.sh fetch
+          bash scripts/fetch-nts.sh
+
+      - name: C core (offline, in the builder)
+        working-directory: src
+        run: |
+          docker run --rm --pull=never --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:$PWD" -w "$PWD" "$SIGNER_BUILDER_IMAGE" bash scripts/build-core.sh x86_64
+
+      # As scripts/generic-images.sh does for GCP: NETWORK_ENTRY=public (it
+      # isn't in the image), IMAGE_TAG=generic, LOG_REDIRECT from the variant.
+      - name: GCP image (built twice)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export GOPROXY=off GOTOOLCHAIN=local NETWORK_ENTRY=public IMAGE_TAG=generic
+          case "$IMAGE_VARIANT" in
+            test) export LOG_REDIRECT=always ;;
+            prod) export LOG_REDIRECT=never ;;
+          esac
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          unset BUILDKIT_BUILDER
+          bash platform-gcp/deploy/build-image.sh
+
+      - name: Compare with the published digest
+        working-directory: src
+        run: |
+          set -euo pipefail
+          out=build/gcp
+          [ "$CHAIN" = mainnet ] || out="$out-$CHAIN"
+          got="$(cat "$out/runner.digest")"
+          # The archive's own index must name the same manifest.
+          idx="$(tar -xOf "$out/runner.oci.tar" index.json | jq -r '.manifests[0].digest')"
+          {
+            echo "### Digest"
+            echo "- built: \`$got\`"
+            echo "- in the OCI archive: \`$idx\`"
+            echo "- published by Lido: \`$EXPECTED_DIGEST\`"
+            echo '```'
+            cat "$out/runner.inputs"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          [ "$got" = "$idx" ] || { echo "::error::runner.digest $got differs from the archive index $idx"; exit 1; }
+          [ "$got" = "$EXPECTED_DIGEST" ] || { echo "::error::built $got, Lido published $EXPECTED_DIGEST: not the released image, nothing is pushed"; exit 1; }
+          git diff --quiet HEAD || { echo "::error::the build changed tracked files"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$out/runner.oci.tar" "$out/runner.digest" "$out/runner.inputs" "$RUNNER_TEMP/dist/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-oci
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  push:
+    name: Push to Artifact Registry
+    needs: [release, build]
+    if: inputs.push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_DIGEST: ${{ needs.release.outputs.digest }}
+      IMAGE: ${{ needs.release.outputs.image }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runner-oci
+          path: ${{ runner.temp }}/dist
+
+      - name: Re-check the archive
+        run: |
+          set -euo pipefail
+          idx="$(tar -xOf "$RUNNER_TEMP/dist/runner.oci.tar" index.json | jq -r '.manifests[0].digest')"
+          [ "$idx" = "$EXPECTED_DIGEST" ] || { echo "::error::archive manifest $idx, want $EXPECTED_DIGEST"; exit 1; }
+
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_ARTIFACT_WRITER_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+
+      - name: Push with the digest unchanged
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || sudo apt-get install -y -qq skopeo >/dev/null
+          umask 077
+          auth="$RUNNER_TEMP/auth.json"
+          jq -n --arg r "$REGISTRY" --arg a "$(printf 'oauth2accesstoken:%s' "$TOKEN" | base64 -w0)" \
+            '{auths: {($r): {auth: $a}}}' >"$auth"
+          ref="$IMAGE:$VERSION"
+          # The repository has immutable tags: a tag that already exists must
+          # name the same digest, and then there is nothing to push.
+          # Manifest digests are hashed from the raw bytes: pipe them, so no
+          # command substitution drops a trailing newline.
+          if skopeo inspect --raw --authfile "$auth" "docker://$ref" >"$RUNNER_TEMP/existing.json" 2>/dev/null; then
+            have="sha256:$(sha256sum <"$RUNNER_TEMP/existing.json" | cut -d' ' -f1)"
+            [ "$have" = "$EXPECTED_DIGEST" ] || { echo "::error::$ref already exists with $have"; exit 1; }
+            echo "$ref already holds $have"
+          else
+            skopeo copy --preserve-digests --dest-authfile "$auth" \
+              "oci-archive:$RUNNER_TEMP/dist/runner.oci.tar" "docker://$ref"
+          fi
+          skopeo inspect --raw --authfile "$auth" "docker://$IMAGE@$EXPECTED_DIGEST" >"$RUNNER_TEMP/pushed.json"
+          got="sha256:$(sha256sum <"$RUNNER_TEMP/pushed.json" | cut -d' ' -f1)"
+          [ "$got" = "$EXPECTED_DIGEST" ] || { echo "::error::registry manifest $got, want $EXPECTED_DIGEST"; exit 1; }
+          rm -f "$auth"
+          {
+            echo "### Pushed"
+            echo "\`$IMAGE@$EXPECTED_DIGEST\` (tag \`$VERSION\`)"
+            echo
+            echo "For devops-tf experimental-workloads: \`hoodi_signer_image_digest = \"$EXPECTED_DIGEST\"\`"
+          } >>"$GITHUB_STEP_SUMMARY"
